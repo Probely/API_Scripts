@@ -33,9 +33,6 @@ Examples:
     # Scan web targets labeled "Production" or "PCI-DSS"
     python run_post_quantum_detection_scan.py --label Production --label PCI-DSS
 
-    # Start the scans in bulk requests (50 targets per request)
-    python run_post_quantum_detection_scan.py --bulk --label Production
-
 Example output:
 
     $ python run_post_quantum_detection_scan.py --label Production
@@ -65,12 +62,18 @@ scan_profile = 'lightning'
 # The API returns at most 100 items per page
 page_length = 100
 
-bulk_size = 50
+# Seconds to wait for each API request before giving up
+request_timeout = 30
 
 # Lightning scans are only supported on web targets ("single"), not on API targets
 target_type = 'single'
 
-finished_scan_statuses = ['canceled', 'completed', 'completed_with_errors', 'failed']
+
+def get_error(response):
+    try:
+        return response.json()
+    except ValueError:
+        return "HTTP {}".format(response.status_code)
 
 
 def get_all_pages(endpoint, headers, params=None):
@@ -81,8 +84,13 @@ def get_all_pages(endpoint, headers, params=None):
 
     while True:
         params['page'] = page
-        response = requests.get(endpoint, headers=headers, params=params)
-        assert response.status_code == 200, response.json()
+        try:
+            response = requests.get(endpoint, headers=headers, params=params, timeout=request_timeout)
+        except requests.RequestException as e:
+            raise SystemExit("Error: {} => GET {}".format(e, endpoint))
+
+        if response.status_code != 200:
+            raise SystemExit("Error: {} => GET {}".format(get_error(response), endpoint))
 
         data = response.json()
         results.extend(data['results'])
@@ -123,27 +131,6 @@ def is_agent_offline(target):
     return scanning_agent is not None and not scanning_agent.get("online")
 
 
-def has_running_scan(target):
-    running_scan = target.get("running_scan")
-    return running_scan is not None and running_scan.get("status") not in finished_scan_statuses
-
-
-def get_error(response):
-    try:
-        return response.json()
-    except ValueError:
-        return "HTTP {}".format(response.status_code)
-
-
-def get_bulk_target_errors(error):
-    target_errors = {}
-    if isinstance(error, dict):
-        for item in error.get("targets", []):
-            if isinstance(item, dict):
-                target_errors.update(item)
-    return target_errors
-
-
 def start_scans(targets, headers):
     scan_now_endpoint = urljoin(api_base_url, "targets/{target_id}/scan_now/")
     started = 0
@@ -154,6 +141,7 @@ def start_scans(targets, headers):
                 scan_now_endpoint.format(target_id=target["id"]),
                 headers=headers,
                 json={"scan_profile": scan_profile},
+                timeout=request_timeout,
             )
         except requests.RequestException as e:
             print("Error: {} => {}".format(e, describe_target(target)))
@@ -168,63 +156,10 @@ def start_scans(targets, headers):
     return started
 
 
-def start_scans_bulk(targets, headers):
-    bulk_start_endpoint = urljoin(api_base_url, "scans/bulk/start/")
-    started = 0
-
-    pending = []
-    for target in targets:
-        if has_running_scan(target):
-            print("Skipped: A scan is already running => {}".format(describe_target(target)))
-        else:
-            pending.append(target)
-
-    for i in range(0, len(pending), bulk_size):
-        batch = pending[i:i + bulk_size]
-
-        # On a 400 listing failed targets, retry the batch without them
-        while len(batch) > 0:
-            try:
-                response = requests.post(
-                    bulk_start_endpoint,
-                    headers=headers,
-                    json={
-                        "targets": [{"id": target["id"]} for target in batch],
-                        "overrides": {"scan_profile": scan_profile},
-                    },
-                )
-            except requests.RequestException as e:
-                for target in batch:
-                    print("Error: {} => {}".format(e, describe_target(target)))
-                break
-
-            if response.status_code == 200:
-                started += len(batch)
-                for target in batch:
-                    print("Started scan on {}".format(describe_target(target)))
-                break
-
-            error = get_error(response)
-            target_errors = get_bulk_target_errors(error)
-            failed = [target for target in batch if target["id"] in target_errors]
-
-            if response.status_code != 400 or len(failed) == 0:
-                for target in batch:
-                    print("Error: {} => {}".format(error, describe_target(target)))
-                break
-
-            for target in failed:
-                print("Error: {} => {}".format(target_errors[target["id"]], describe_target(target)))
-            batch = [target for target in batch if target["id"] not in target_errors]
-
-    return started
-
-
 def main():
 
     parser = argparse.ArgumentParser(formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument('-l', '--label', help='Target label name (or ID) to filter web targets. Can be used multiple times.\n--label Production --label PCI-DSS: web targets with label "Production" or "PCI-DSS"', action='append', default=[], required=False)
-    parser.add_argument('--bulk', help='Start scans in bulk requests of {} targets, instead of one request per target.\nTargets with a scan already running are skipped.'.format(bulk_size), action='store_true', required=False)
     args = parser.parse_args()
 
     if jwt_token is None:
@@ -258,10 +193,7 @@ def main():
 
     print("Starting {} scan on {} web target(s)".format(scan_profile, len(targets)))
 
-    if args.bulk:
-        started = start_scans_bulk(targets, headers)
-    else:
-        started = start_scans(targets, headers)
+    started = start_scans(targets, headers)
 
     print("Started {} of {} scan(s)".format(started, len(targets)))
 
